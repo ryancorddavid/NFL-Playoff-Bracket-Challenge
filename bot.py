@@ -12,7 +12,7 @@ load_dotenv()
 class PlayoffBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
-        super().__init__(command_prefix="!", intents=intents)
+        super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.db_pool = None
         with open("config.json", "r", encoding="utf-8") as f:
             self.config = json.load(f)
@@ -29,7 +29,8 @@ class PlayoffBot(commands.Bot):
         await super().close()
 
     async def on_ready(self):
-        print(f"Logged in as {self.user} (ID: {self.user.id})")
+        lock_env = os.getenv("BRACKET_LOCK_TIME", "default (2027-01-09 16:30 ET)")
+        print(f"Logged in as {self.user} (ID: {self.user.id}) | Bracket Lock: {lock_env}")
 
 
 if __name__ == "__main__":

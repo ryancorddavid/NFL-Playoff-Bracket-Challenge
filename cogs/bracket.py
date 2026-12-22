@@ -1,9 +1,31 @@
+import os
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 import db
+
+# Single global lock deadline for the ENTIRE bracket.
+# You can override this in your .env with BRACKET_LOCK_TIME=2027-01-09T16:30:00-05:00
+_ENV_LOCK = os.getenv("BRACKET_LOCK_TIME")
+if _ENV_LOCK:
+    LOCK_TIME = datetime.fromisoformat(_ENV_LOCK).astimezone(timezone.utc)
+else:
+    # Default: Saturday, Jan 9, 2027 at 4:30 PM ET (converted to UTC)
+    LOCK_TIME = datetime(2027, 1, 9, 16, 30, tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
+
+
+def is_bracket_locked() -> bool:
+    """Returns True once the single submission deadline has passed."""
+    return datetime.now(timezone.utc) >= LOCK_TIME
+
+
+def lock_timestamp() -> int:
+    """Unix timestamp for Discord's dynamic <t:UNIX:F> / <t:UNIX:R> formatting."""
+    return int(LOCK_TIME.timestamp())
 
 
 class GamePickSelect(discord.ui.Select):
@@ -31,12 +53,21 @@ class GamePickSelect(discord.ui.Select):
             max_values=1,
             options=options,
             custom_id=f"pick:{self.game_id}",
+            disabled=is_bracket_locked(),
         )
 
     async def callback(self, interaction: discord.Interaction):
         if interaction.channel_id != self.bracket_channel_id:
             await interaction.response.send_message(
                 f"⛔ Please use bracket controls in <#{self.bracket_channel_id}>.",
+                ephemeral=True,
+            )
+            return
+
+        # Hard stop even if the dropdown message was opened before the deadline
+        if is_bracket_locked():
+            await interaction.response.send_message(
+                f"🔒 Brackets locked <t:{lock_timestamp()}:R> (<t:{lock_timestamp()}:F>). Picks can no longer be edited.",
                 ephemeral=True,
             )
             return
@@ -76,19 +107,28 @@ class BracketCog(commands.Cog):
             return False
         return True
 
-    @app_commands.command(name="help", description="Show all NFL Playoff Bracket commands.")
+    @app_commands.command(name="help", description="Show rules, deadline, and all NFL Playoff Bracket commands.")
     async def help_command(self, interaction: discord.Interaction):
+        ts = lock_timestamp()
+        status = (
+            f"🔒 **Locked** — Closed <t:{ts}:R> (<t:{ts}:F>). No further edits allowed."
+            if is_bracket_locked()
+            else f"🟢 **Open** — Edit anytime until <t:{ts}:F> (<t:{ts}:R>)."
+        )
+
         embed = discord.Embed(
-            title="🏈 NFL Playoff Bracket — Commands",
+            title="🏈 NFL Playoff Bracket — Commands & Rules",
             description=(
                 f"All commands can only be used in <#{self.bracket_channel_id}>.\n"
-                "Picks lock **1 hour before** the first kickoff of each round."
+                f"**Status:** {status}\n\n"
+                "There is **one global deadline** for the entire bracket. "
+                "Once that deadline passes, your picks are permanently locked — no round-by-round edits."
             ),
-            color=discord.Color.green(),
+            color=discord.Color.red() if is_bracket_locked() else discord.Color.green(),
         )
         embed.add_field(
             name="`/bracket <round>`",
-            value="Open dropdown menus to submit or edit your picks for **Wild Card**, **Divisional**, **Conference**, or **Super Bowl**.",
+            value="Open dropdown menus to submit or edit your picks before the global deadline.",
             inline=False,
         )
         embed.add_field(
@@ -106,10 +146,10 @@ class BracketCog(commands.Cog):
             value="Mark a game as final, record the winner, and recalculate the leaderboard.",
             inline=False,
         )
-        embed.set_footer(text="Re-run /bracket anytime before lock to change your picks.")
+        embed.set_footer(text="Submit or edit your picks anytime before the global lock deadline.")
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @app_commands.command(name="bracket", description="Submit or edit your picks for a playoff round.")
+    @app_commands.command(name="bracket", description="Submit or edit your playoff picks before the lock deadline.")
     @app_commands.choices(round=[
         app_commands.Choice(name="Wild Card", value="WC"),
         app_commands.Choice(name="Divisional", value="DIV"),
@@ -117,6 +157,14 @@ class BracketCog(commands.Cog):
         app_commands.Choice(name="Super Bowl", value="SB"),
     ])
     async def bracket(self, interaction: discord.Interaction, round: app_commands.Choice[str]):
+        if is_bracket_locked():
+            ts = lock_timestamp()
+            await interaction.response.send_message(
+                f"🔒 Brackets locked <t:{ts}:R> (<t:{ts}:F>). Picks can no longer be edited.",
+                ephemeral=True,
+            )
+            return
+
         round_row, games = await db.get_round_games_and_picks(
             self.bot.db_pool, round.value, interaction.user.id
         )
@@ -127,21 +175,11 @@ class BracketCog(commands.Cog):
             )
             return
 
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-        lock_at = round_row["lock_at_utc"]
-        ts = int(lock_at.replace(tzinfo=timezone.utc).timestamp())
-
-        if now >= lock_at:
-            await interaction.response.send_message(
-                f"🔒 **{round_row['name']}** locked <t:{ts}:R>. Picks can no longer be edited.",
-                ephemeral=True,
-            )
-            return
-
+        ts = lock_timestamp()
         view = RoundPickView(self.bot.db_pool, self.bracket_channel_id, games)
         await interaction.response.send_message(
-            f"🏈 **{round_row['name']} Picks** — Locks <t:{ts}:R> (<t:{ts}:F>)\n"
-            "Select a winner for each matchup below. Re-run `/bracket` anytime before lock to edit.",
+            f"🏈 **{round_row['name']} Picks** — Global lock <t:{ts}:R> (<t:{ts}:F>)\n"
+            "Select a winner for each matchup below. Re-run `/bracket` anytime before the deadline to edit.",
             view=view,
             ephemeral=True,
         )
@@ -154,16 +192,20 @@ class BracketCog(commands.Cog):
             await interaction.response.send_message("No playoff games are configured yet.", ephemeral=True)
             return
 
-        embed = discord.Embed(title=f"🏈 {target.display_name}'s Playoff Bracket", color=discord.Color.blue())
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        ts = lock_timestamp()
+        status_line = f"🔒 **Locked** (closed <t:{ts}:R>)" if is_bracket_locked() else f"🔓 **Open** (locks <t:{ts}:R>)"
+
+        embed = discord.Embed(
+            title=f"🏈 {target.display_name}'s Playoff Bracket",
+            description=status_line,
+            color=discord.Color.red() if is_bracket_locked() else discord.Color.blue(),
+        )
 
         by_round: dict[str, list[dict]] = {}
         for r in rows:
             by_round.setdefault(r["round_name"], []).append(r)
 
         for rname, games in by_round.items():
-            locked = now >= games[0]["lock_at_utc"]
-            status_tag = "🔒 Locked" if locked else "🔓 Open"
             lines = []
             for g in games:
                 pick = g["picked_team"] or "*(no pick)*"
@@ -172,7 +214,7 @@ class BracketCog(commands.Cog):
                 else:
                     icon = "⏳"
                 lines.append(f"{icon} `{g['away_team']} @ {g['home_team']}` — **{pick}**")
-            embed.add_field(name=f"{rname} ({status_tag})", value="\n".join(lines), inline=False)
+            embed.add_field(name=rname, value="\n".join(lines), inline=False)
 
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
